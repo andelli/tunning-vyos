@@ -1,0 +1,90 @@
+#/config/scripts/vyos-postconfig-bootup.script
+#
+# VyOS Post-Boot Performance Tuning
+# Optimized for VMware (vmxnet3/mlx5)
+#
+
+set +e
+
+# Wait until interfaces are ready
+sleep 10
+
+# Detect first ethernet interface automatically
+IFACE=$(ip -o link show | awk -F': ' '/eth[0-9]/{print $2; exit}')
+
+[ -z "$IFACE" ] && exit 0
+
+# Detect CPU count
+CPU_COUNT=$(nproc)
+
+# Generate CPU mask (supports unlimited CPUs)
+CPU_MASK=$(python3 - <<EOF
+n=${CPU_COUNT}
+mask=(1<<n)-1
+print(format(mask,'x'))
+EOF
+)
+
+logger -t vyos-postconfig "Applying tuning: IF=${IFACE}, CPU=${CPU_COUNT}"
+
+########################################
+# Transparent Huge Pages
+########################################
+
+THP="/sys/kernel/mm/transparent_hugepage/enabled"
+
+[ -f "$THP" ] && echo never > "$THP"
+
+########################################
+# Kernel Networking
+########################################
+
+sysctl -q -w net.core.netdev_max_backlog=250000
+
+sysctl -q -w net.ipv4.neigh.default.gc_thresh1=4096
+sysctl -q -w net.ipv4.neigh.default.gc_thresh2=8192
+sysctl -q -w net.ipv4.neigh.default.gc_thresh3=16384
+
+sysctl -q -w net.ipv4.conf.all.rp_filter=0
+sysctl -q -w net.ipv4.conf.default.rp_filter=0
+
+sysctl -q -w vm.swappiness=1
+
+########################################
+# Ring Buffer
+########################################
+
+ethtool -G ${IFACE} rx 4096 tx 4096 >/dev/null 2>&1
+
+########################################
+# RSS Queue
+########################################
+
+ethtool -L ${IFACE} combined ${CPU_COUNT} >/dev/null 2>&1
+
+########################################
+# GRO/LRO
+########################################
+
+ethtool -K ${IFACE} gro off >/dev/null 2>&1
+ethtool -K ${IFACE} lro off >/dev/null 2>&1
+
+########################################
+# RPS
+########################################
+
+for q in /sys/class/net/${IFACE}/queues/rx-*/rps_cpus; do
+    [ -f "$q" ] && echo "${CPU_MASK}" > "$q"
+done
+
+########################################
+# XPS
+########################################
+
+for q in /sys/class/net/${IFACE}/queues/tx-*/xps_cpus; do
+    [ -f "$q" ] && echo "${CPU_MASK}" > "$q"
+done
+
+logger -t vyos-postconfig "Tuning completed"
+
+exit 0
